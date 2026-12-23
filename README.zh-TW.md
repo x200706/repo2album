@@ -6,9 +6,9 @@ Demo: [https://x200706.github.io/repo2album/](https://x200706.github.io/repo2alb
 - **自動掃描**：透過GitHub Contents API自動讀取相簿和照片
 - **動態渲染**：免手動維護檔案列表，新增/刪除照片後透過GitHub Contents API實現自動更新
 - **響應式設計**：支援電腦、平板、手機等各種設備
-- **圖片放大**：使用PhotoSwipe 5套件進行圖片展示，支援圖片放大、縮放、手勢滑動切換
+- **燈箱檢視**：點照片放大檢視，可用左右按鈕、鍵盤方向鍵或手機左右滑動切換上下張，Esc 關閉
 - **惰性載入**：圖片惰性載入，提升頁面載入速度
-- **簡單配置**：使用者fork此倉庫後只需要直接在JavaScript文件`gellery.js`中修改配置，就能完成所有設定
+- **簡單配置**：使用者fork此倉庫後只需要直接在JavaScript文件`gallery.js`中修改配置，就能完成所有設定
 
 ## 快速開始
 ### 1. 創建 GitHub 倉庫
@@ -69,8 +69,8 @@ const config = {
 ## 技術細節
 
 - **前端框架**：HTML5 + CSS3 + JavaScript (ES6+)
-- **CSS 框架**：Tailwind CSS v3
-- **圖片預覽套件**：PhotoSwipe 5
+- **樣式**：純 CSS（不需任何框架或 CDN），色調集中在 `style.css` 開頭的 CSS 變數，可自行替換
+- **燈箱**：自寫，無外部套件
 - **API**：GitHub Contents API
 
 ## 注意事項
