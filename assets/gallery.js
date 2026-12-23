@@ -9,567 +9,308 @@ const config = {
 
   // 相簿配置
   albumsPath: 'albums', // 相簿存放的資料夾名稱
-  
+
   // 支援的圖片格式
-  supportedImageFormats: ['jpg', 'jpeg', 'png', 'webp'],
-  
+  supportedImageFormats: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif'],
+
   // API 請求配置
   apiBaseUrl: 'https://api.github.com',
   rawBaseUrl: 'https://raw.githubusercontent.com',
-  
+
   // 外觀配置
   siteTitle: 'repo2album', // 網站標題
   siteDescription: '把Github倉庫秒變公開相簿' // 網站描述
 };
 
-// DOM 元素引用
-const elements = {
-  albumsContainer: document.getElementById('albums-container'),
-  albumDetails: document.getElementById('album-details'),
-  albumTitle: document.getElementById('album-title'),
-  photosContainer: document.getElementById('photos-container'),
-  backToAlbumsBtn: document.getElementById('back-to-albums')
+// ==================================================
+// 以下為程式本體
+// ==================================================
+const $ = (sel) => document.querySelector(sel);
+
+const el = {
+  albums: $('#albums-container'),
+  details: $('#album-details'),
+  title: $('#album-title'),
+  count: $('#album-count'),
+  photos: $('#photos-container'),
+  back: $('#back-to-albums'),
+  lb: $('#lightbox'),
+  lbImage: $('.lb-image'),
+  lbName: $('.lb-name'),
+  lbCounter: $('.lb-counter'),
+  lbPrev: $('.lb-prev'),
+  lbNext: $('.lb-next'),
+  lbClose: $('.lb-close')
 };
 
-// 簡單的圖片預覽功能
-let previewModal = null;
+const NO_IMAGE = 'no_image.png';
+const cache = new Map(); // 同一路徑只打一次 API（未認證每小時 60 次）
 
-// 初始化應用
-async function initApp() {
-  try {    
-    // 依照設定更新網站標題和描述
-    if (config.siteTitle) {
-      document.querySelector('h1').textContent = config.siteTitle;
-    }
-    if (config.siteDescription) {
-      document.querySelector('p.text-accent').textContent = config.siteDescription;
-    }
-    
-    console.log('配置已加載:', config);
-    
-    console.log('配置加載成功:', {
-      repoOwner: config.repoOwner,
-      repoName: config.repoName,
-      branch: config.branch,
-      albumsPath: config.albumsPath
-    });
-    
-    // 載入相簿列表
-    loadAlbums();
-    
-    // 綁定返回按鈕事件
-    elements.backToAlbumsBtn.addEventListener('click', showAlbumsList);
-    
-    // 處理 URL 參數，檢查能否直接訪問相簿
-    const urlParams = new URLSearchParams(window.location.search);
-    const albumName = urlParams.get('album');
-    if (albumName) {
-      loadAlbumPhotos(decodeURIComponent(albumName));
-    }
-  } catch (error) {
-    console.error('初始化應用失敗:', error);
-    elements.albumsContainer.innerHTML = `
-      <div class="col-span-full error-message">
-        <i class="fa fa-exclamation-circle mr-2"></i>
-        初始化應用失敗，請檢查配置文件或網絡連接
-      </div>
-    `;
-  }
+// ---------- 工具 ----------
+function escapeHTML(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
 }
 
-// 載入所有相簿
-async function loadAlbums() {
-  try {
-    // 清空容器
-    elements.albumsContainer.innerHTML = `
-      <div class="col-span-full text-center py-12">
-        <div class="inline-block animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-primary"></div>
-        <p class="mt-4 text-accent">正在載入相簿...</p>
-      </div>
-    `;
-    
-    console.log(`開始加載載入列表，相簿根路徑: ${config.albumsPath}`);
-    
-    // 調用 GitHub API 取得 albums 資料夾內容
-    const albumsData = await fetchGitHubContents(config.albumsPath);
-    
-    // 打印原始數據
-    console.log('相簿列表原始數據:', albumsData);
-    
-    // 過濾出資料夾（相簿）
-    const albums = albumsData.filter(item => item.type === 'dir');
-    console.log(`找到 ${albums.length} 個相簿資料夾`);
-    
-    // 如果沒有相簿
-    if (albums.length === 0) {
-      elements.albumsContainer.innerHTML = `
-        <div class="col-span-full empty-state">
-          <i class="fa fa-folder-open-o"></i>
-          <h3 class="text-xl font-semibold mb-2">沒有相簿</h3>
-          <p>在 albums 資料夾中創建子資料夾來添加相簿</p>
-        </div>
-      `;
-      return;
+function encodePath(path) {
+  return path.split('/').map(encodeURIComponent).join('/');
+}
+
+function rawUrl(path) {
+  return `${config.rawBaseUrl}/${config.repoOwner}/${config.repoName}/${config.branch}/${encodePath(path)}`;
+}
+
+function isImage(item) {
+  if (item.type !== 'file') return false;
+  const ext = item.name.split('.').pop().toLowerCase();
+  return config.supportedImageFormats.includes(ext);
+}
+
+const collator = new Intl.Collator('zh-Hant', { numeric: true, sensitivity: 'base' });
+const byName = (a, b) => collator.compare(a.name, b.name);
+
+async function fetchContents(path) {
+  if (cache.has(path)) return cache.get(path);
+  const url = `${config.apiBaseUrl}/repos/${config.repoOwner}/${config.repoName}/contents/${encodePath(path)}?ref=${encodeURIComponent(config.branch)}`;
+  const request = fetch(url).then(async (res) => {
+    if (!res.ok) {
+      const limited = res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0';
+      const err = new Error(limited
+        ? 'GitHub API 每小時請求次數已用完，請稍後再試'
+        : `GitHub API 回應 ${res.status} ${res.statusText}`);
+      err.url = url;
+      throw err;
     }
-    
-    // 加載每個相簿的封面和照片數量
-    const albumsWithInfo = await Promise.all(albums.map(async (album) => {
+    return res.json();
+  });
+  cache.set(path, request);
+  request.catch(() => cache.delete(path));
+  return request;
+}
+
+function statusHTML(text, { loading = false } = {}) {
+  return `<div class="status">${loading ? '<span class="spinner"></span>' : ''}<p>${escapeHTML(text)}</p></div>`;
+}
+
+function errorHTML(error) {
+  return `
+    <div class="status error">
+      <p>載入失敗：${escapeHTML(error.message)}</p>
+      <p class="muted">請確認 gallery.js 中的使用者名稱、倉庫名稱與分支是否正確，以及倉庫是否公開。</p>
+      ${error.url ? `<p><code>${escapeHTML(error.url)}</code></p>` : ''}
+    </div>`;
+}
+
+// 縮圖載入完成後再淡入；失敗改顯示預設圖
+function thumbImg(src, alt) {
+  return `<img src="${escapeHTML(src)}" alt="${escapeHTML(alt)}" loading="lazy" decoding="async"
+    onload="this.classList.add('loaded')"
+    onerror="this.onerror=null;this.src='${NO_IMAGE}'">`;
+}
+
+// ---------- 相簿列表 ----------
+async function loadAlbums() {
+  el.albums.innerHTML = statusHTML('正在載入相簿…', { loading: true });
+  try {
+    const items = await fetchContents(config.albumsPath);
+    const dirs = items.filter((i) => i.type === 'dir').sort(byName);
+
+    const albums = await Promise.all(dirs.map(async (dir) => {
       try {
-        console.log(`正在處理相簿: ${album.name}`);
-        
-        // 獲取相簿中的所有文件
-        const photosData = await fetchGitHubContents(`${config.albumsPath}/${album.name}`);
-        
-        console.log(`相簿 ${album.name} 的原始數據:`, photosData);
-        
-        // 檢查返回的數據是否為數組
-        if (!Array.isArray(photosData)) {
-          console.error(`相簿 ${album.name} 返回的數據不是array:`, photosData);
-          return {
-            ...album,
-            coverPhoto: null,
-            photoCount: 0
-          };
-        }
-        
-        // 印出所有檔案列表
-        const allFiles = photosData.map(item => `${item.name} (${item.type})`).join(', ');
-        console.log(`相簿 ${album.name} 中的所有檔案: ${allFiles}`);
-        
-        // 過濾出支援的圖片檔案
-        const photos = photosData.filter(item => {
-          if (item.type !== 'file') {
-            console.log(`跳過非支援檔案類型: ${item.name} (${item.type})`);
-            return false;
-          }
-          
-          const extension = item.name.split('.').pop().toLowerCase();
-          const isSupported = config.supportedImageFormats.includes(extension);
-          console.log(`檢查檔案: ${item.name}, 格式: ${extension}, 支援: ${isSupported}`);
-          return isSupported;
-        });
-        
-        console.log(`相簿 ${album.name} 中找到 ${photos.length} 張支援的照片`);
-        
-        // 獲取第一張圖片作為封面
-        const coverPhoto = photos.length > 0 ? photos[0] : null;
-        
-        if (coverPhoto) {
-          console.log(`相簿 ${album.name} 的封面照片: ${coverPhoto.name}`);
-        } else {
-          console.log(`相簿 ${album.name} 沒有找到封面照片`);
-        }
-        
-        return {
-          ...album,
-          coverPhoto,
-          photoCount: photos.length
-        };
-      } catch (error) {
-        console.error(`載入相簿 ${album.name} 資訊時出錯:`, error);
-        return {
-          ...album,
-          coverPhoto: null,
-          photoCount: 0
-        };
+        const photos = (await fetchContents(dir.path)).filter(isImage).sort(byName);
+        return { name: dir.name, cover: photos[0] || null, count: photos.length };
+      } catch {
+        return { name: dir.name, cover: null, count: 0 };
       }
     }));
-    
-    // 過濾掉沒有照片的相簿
-    const validAlbums = albumsWithInfo.filter(album => album.photoCount > 0);
-    
-    // 渲染相簿列表
-    renderAlbums(validAlbums);
-  } catch (error) {
-    console.error('載入相簿列表時出錯:', error);
-    elements.albumsContainer.innerHTML = `
-      <div class="col-span-full error-message">
-        <i class="fa fa-exclamation-circle mr-2"></i>
-        載入相簿列表失敗，請檢查網絡連接或稍後再試
-      </div>
-    `;
-  }
-}
 
-// 渲染相簿列表
-function renderAlbums(albums) {
-  // 清空容器
-  elements.albumsContainer.innerHTML = '';
-  
-  // 渲染每個相簿卡片
-  albums.forEach((album, index) => {
-    // 創建相簿卡片元素
-    const albumCard = document.createElement('div');
-    albumCard.className = 'album-card fade-in';
-    albumCard.style.animationDelay = `${index * 0.1}s`;
-    
-    // 相簿封面圖片 URL
-    let coverUrl = '';
-    if (album.coverPhoto) {
-      console.log(`為相簿 ${album.name} 生成封面 URL，照片路徑: ${album.coverPhoto.path}`);
-      coverUrl = getRawFileUrl(album.coverPhoto.path);
-      console.log(`相簿 ${album.name} 的封面 URL: ${coverUrl}`);
-    } else {
-      // 如果沒有封面圖片，使用預設圖片
-      console.log(`相簿 ${album.name} 沒有封面照片，使用預設圖片`);
-      coverUrl = 'https://raw.githubusercontent.com/x200706/repo2album/refs/heads/main/no_image.png';
-    }
-    
-    // 設置相簿卡片內容，含錯誤處理
-    albumCard.innerHTML = `
-      <div class="relative overflow-hidden">
-        <img 
-          src="${coverUrl}" 
-          alt="${album.name}" 
-          class="album-card-image"
-          onerror="this.onerror=null; this.src='https://raw.githubusercontent.com/x200706/repo2album/refs/heads/main/no_image.png'; console.error('封面圖片載入失敗:', this.src)"
-        >
-      </div>
-      <div class="album-card-content">
-        <h3 class="album-card-title">${album.name}</h3>
-        <p class="album-card-count">${album.photoCount} 張照片</p>
-      </div>
-    `;
-    
-    // 點擊相簿卡片，載入相簿照片
-    albumCard.addEventListener('click', () => {
-      loadAlbumPhotos(album.name);
-    });
-    
-    // 加入容器
-    elements.albumsContainer.appendChild(albumCard);
-  });
-}
-
-// 載入相簿中的照片
-async function loadAlbumPhotos(albumName) {
-  try {
-    console.log(`開始載入相簿照片，相簿名稱: ${albumName}`);
-    
-    // 更新 URL 參數，以便可以直接分享相簿鏈接
-    const url = new URL(window.location);
-    url.searchParams.set('album', albumName);
-    window.history.pushState({}, '', url);
-    
-    // 顯示相簿詳情頁，隱藏相簿列表
-    showAlbumDetails(albumName);
-    
-    // 清空照片容器
-    elements.photosContainer.innerHTML = `
-      <div class="col-span-full text-center py-12">
-        <div class="inline-block animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-primary"></div>
-        <p class="mt-4 text-accent">正在載入照片...</p>
-      </div>
-    `;
-    
-    // 構建相簿路徑
-    const albumPath = `${config.albumsPath}/${albumName}`;
-    console.log(`相簿完整路徑: ${albumPath}`);
-    
-    // 調用 GitHub API 取得相簿中的所有檔案
-    const photosData = await fetchGitHubContents(albumPath);
-    
-    // 印出原始資料
-    console.log('照片列表原始資料:', photosData);
-    
-    // 過濾出支援的圖片檔案
-    const photos = photosData.filter(item => {
-      if (item.type !== 'file') return false;
-      const extension = item.name.split('.').pop().toLowerCase();
-      return config.supportedImageFormats.includes(extension);
-    });
-    
-    // 如果沒有照片
-    if (photos.length === 0) {
-      elements.photosContainer.innerHTML = `
-        <div class="col-span-full empty-state">
-          <i class="fa fa-picture-o"></i>
-          <h3 class="text-xl font-semibold mb-2">沒有照片</h3>
-          <p>這個相簿還沒有照片</p>
-        </div>
-      `;
+    const visible = albums.filter((a) => a.count > 0);
+    if (visible.length === 0) {
+      el.albums.innerHTML = statusHTML(`還沒有相簿。在 ${config.albumsPath} 資料夾裡建立子資料夾並放入照片即可。`);
       return;
     }
-    
-    // 渲染照片列表
-    renderPhotos(photos, albumName);
+
+    el.albums.innerHTML = visible.map((a, i) => `
+      <button class="album-card fade-in" type="button" data-album="${escapeHTML(a.name)}" style="animation-delay:${i * 60}ms">
+        <span class="thumb">${thumbImg(a.cover ? rawUrl(a.cover.path) : NO_IMAGE, a.name)}</span>
+        <span class="meta">
+          <span class="name">${escapeHTML(a.name)}</span>
+          <span class="count">${a.count} 張</span>
+        </span>
+      </button>`).join('');
   } catch (error) {
-    console.error(`載入相簿 ${albumName} 照片時出錯:`, error);
-    elements.photosContainer.innerHTML = `
-      <div class="col-span-full error-message">
-        <i class="fa fa-exclamation-circle mr-2"></i>
-        載入照片失敗，請檢查網絡連線或稍後再試
-      </div>
-    `;
+    console.error(error);
+    el.albums.innerHTML = errorHTML(error);
   }
 }
 
-// 渲染照片列表
-function renderPhotos(photos, albumName) {
-  // 清空容器
-  elements.photosContainer.innerHTML = '';
-  
-  // 為 PhotoSwipe 準備數據
-  const galleryItems = [];
-  
-  // 渲染每張照片
-  photos.forEach((photo, index) => {
-    // 照片 URL
-    const photoUrl = getRawFileUrl(photo.path);
-    
-    // 建立照片卡片元素
-    const photoCard = document.createElement('div');
-    photoCard.className = 'photo-card fade-in';
-    photoCard.style.animationDelay = `${index * 0.05}s`;
-    
-    // 設置照片卡片內容
-    photoCard.innerHTML = `
-      <div class="relative overflow-hidden">
-        <img 
-          src="${photoUrl}" 
-          alt="${photo.name}" 
-          class="photo-image lazy" 
-          data-src="${photoUrl}"
-          loading="lazy"
-        >
-      </div>
-    `;
-    
-    // 添加到容器
-    elements.photosContainer.appendChild(photoCard);
-    
-    // 點擊照片，打開簡單預覽
-    photoCard.addEventListener('click', () => {
-      console.log(`點擊照片 ${index}: ${photo.name}`);
-      openImagePreview(photoUrl, photo.name);
-    });
-  });
-  
-  // 初始化圖片惰性載入
-  initLazyLoading();
-}
+el.albums.addEventListener('click', (e) => {
+  const card = e.target.closest('.album-card');
+  if (card) openAlbum(card.dataset.album);
+});
 
-// 初始化圖片惰性載入
-function initLazyLoading() {
-  const lazyImages = document.querySelectorAll('img.lazy');
-  
-  if ('IntersectionObserver' in window) {
-    const imageObserver = new IntersectionObserver((entries, observer) => {
-      entries.forEach(entry => {
-        if (entry.isIntersecting) {
-          const img = entry.target;
-          img.src = img.dataset.src;
-          img.classList.remove('lazy');
-          imageObserver.unobserve(img);
-        }
-      });
-    });
-    
-    lazyImages.forEach(img => imageObserver.observe(img));
-  } else {
-    // 回滾方案，適用於不支持 IntersectionObserver 的瀏覽器
-    lazyImages.forEach(img => {
-      img.src = img.dataset.src;
-      img.classList.remove('lazy');
-    });
+// ---------- 相簿內頁 ----------
+let currentPhotos = [];
+
+async function openAlbum(name, { push = true } = {}) {
+  if (push) {
+    const url = new URL(location.href);
+    url.searchParams.set('album', name);
+    history.pushState({ album: name }, '', url);
   }
-}
 
-// 打開簡單的圖片預覽
-function openImagePreview(imageUrl, imageName) {
-  console.log('打開圖片預覽:', imageName);
-  
-  // 如果已經有預覽視窗，先移除
-  if (previewModal) {
-    document.body.removeChild(previewModal);
-  }
-  
-  // 建立預覽視窗元素
-  previewModal = document.createElement('div');
-  previewModal.className = 'fixed inset-0 bg-black bg-opacity-90 z-50 flex items-center justify-center p-4 transition-opacity duration-300 opacity-0';
-  previewModal.id = 'image-preview-modal';
-  
-  // 預覽視窗內容
-  previewModal.innerHTML = `
-    <div class="relative max-w-6xl max-h-[90vh] w-full">
-      <!-- 關閉按鈕 -->
-      <button class="absolute top-4 right-4 bg-white bg-opacity-20 hover:bg-opacity-30 text-white rounded-full w-10 h-10 flex items-center justify-center transition-colors z-10" onclick="closeImagePreview()">
-        <i class="fa fa-times"></i>
-      </button>
-      
-      <!-- 圖片容器 -->
-      <div class="bg-white bg-opacity-10 rounded-lg overflow-hidden shadow-2xl">
-        <img 
-          src="${imageUrl}" 
-          alt="${imageName}" 
-          class="max-w-full max-h-[80vh] object-contain mx-auto"
-          onclick="closeImagePreview()"
-        >
-        <div class="p-4 text-white text-center">
-          <p class="text-sm truncate">${imageName}</p>
-          <p class="text-xs text-gray-300 mt-1">點擊圖片或按 ESC 關閉</p>
-        </div>
-      </div>
-    </div>
-  `;
-  
-  // 添加到頁面
-  document.body.appendChild(previewModal);
-  
-  // 添加淡入動畫
-  setTimeout(() => {
-    previewModal.classList.add('opacity-100');
-  }, 10);
-  
-  // 添加 ESC 鍵關閉功能
-  const handleEscKey = (e) => {
-    if (e.key === 'Escape') {
-      closeImagePreview();
-      document.removeEventListener('keydown', handleEscKey);
-    }
-  };
-  document.addEventListener('keydown', handleEscKey);
-  
-  // 點擊背景關閉
-  previewModal.addEventListener('click', (e) => {
-    if (e.target === previewModal) {
-      closeImagePreview();
-    }
-  });
-}
+  document.title = `${name}｜${config.siteTitle}`;
+  el.title.textContent = name;
+  el.count.textContent = '';
+  el.albums.hidden = true;
+  el.details.hidden = false;
+  el.photos.innerHTML = statusHTML('正在載入照片…', { loading: true });
+  window.scrollTo(0, 0);
 
-// 關閉圖片預覽
-function closeImagePreview() {
-  if (previewModal) {
-    // 淡出動畫
-    previewModal.classList.remove('opacity-100');
-    previewModal.classList.add('opacity-0');
-    
-    // 移除元素
-    setTimeout(() => {
-      if (previewModal && document.body.contains(previewModal)) {
-        document.body.removeChild(previewModal);
-        previewModal = null;
-      }
-    }, 300);
-    
-    // 移除 ESC 鍵監聽
-    document.removeEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeImagePreview();
-    });
-  }
-}
-
-// 顯示相簿列表
-function showAlbumsList() {
-  // 更新 URL，移除相簿參數
-  const url = new URL(window.location);
-  url.searchParams.delete('album');
-  window.history.pushState({}, '', url);
-  
-  // 顯示相簿列表，隱藏相簿詳情
-  elements.albumsContainer.classList.remove('hidden');
-  elements.albumDetails.classList.add('hidden');
-  
-  // 關閉任何打開的預覽
-  closeImagePreview();
-}
-
-// 顯示相簿詳情
-function showAlbumDetails(albumName) {
-  // 設置相簿標題
-  elements.albumTitle.textContent = albumName;
-  
-  // 顯示相簿詳情，隱藏相簿列表
-  elements.albumsContainer.classList.add('hidden');
-  elements.albumDetails.classList.remove('hidden');
-}
-
-// 調用 GitHub API 取得內容
-async function fetchGitHubContents(path) {
-  // 嚴格使用 URL 編碼，確保中文路徑正確處理
-  // 首先將路徑按 '/' 分割，然後對每部分分別編碼，最後重新組合
-  const pathParts = path.split('/');
-  const encodedPathParts = pathParts.map(part => encodeURIComponent(part));
-  const encodedPath = encodedPathParts.join('/');
-  
-  const apiUrl = `${config.apiBaseUrl}/repos/${config.repoOwner}/${config.repoName}/contents/${encodedPath}?ref=${config.branch}`;
-  
   try {
-    console.log(`正在請求 GitHub API: ${apiUrl}`);
-    console.log(`原始路徑: ${path}`);
-    console.log(`encode後路徑: ${encodedPath}`);
-    
-    const response = await fetch(apiUrl);
-    
-    // 檢查回應狀態
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`API 請求失敗: ${response.status} ${response.statusText}`, errorText);
-      throw new Error(`API 請求失敗: ${response.status} ${response.statusText}\n${errorText}`);
+    const photos = (await fetchContents(`${config.albumsPath}/${name}`)).filter(isImage).sort(byName);
+    if (el.title.textContent !== name) return; // 載入期間已切換到別本
+    currentPhotos = photos.map((p) => ({ name: p.name, url: rawUrl(p.path) }));
+
+    if (currentPhotos.length === 0) {
+      el.photos.innerHTML = statusHTML('這本相簿還沒有照片');
+      return;
     }
-    
-    const data = await response.json();
-    console.log(`API 請求成功，返回 ${data.length || 0} 個項目`);
-    console.log('返回的資料範例:', data.length > 0 ? data[0] : '無數據');
-    return data;
+
+    el.count.textContent = `${currentPhotos.length} 張`;
+    el.photos.innerHTML = currentPhotos.map((p, i) => `
+      <button class="photo-card fade-in" type="button" data-index="${i}" style="animation-delay:${Math.min(i, 20) * 30}ms" aria-label="${escapeHTML(p.name)}">
+        <span class="thumb">${thumbImg(p.url, p.name)}</span>
+      </button>`).join('');
   } catch (error) {
-    console.error(`取得 ${path} 內容時出錯:`, error);
-    
-    // 顯示更詳細的錯誤信息
-    elements.albumsContainer.innerHTML = `
-      <div class="col-span-full error-message">
-        <i class="fa fa-exclamation-circle mr-2"></i>
-        載入失敗: ${error.message}
-        <div class="mt-2 text-sm">
-          請檢查以下內容:
-          <ul class="list-disc pl-5 mt-1">
-            <li>GitHub 使用者名和倉庫名是否正確</li>
-            <li>倉庫是否為公開</li>
-            <li>網絡連線是否正常</li>
-            <li>GitHub API 限制是否已達到</li>
-            <li>中文路徑是否正確編碼</li>
-          </ul>
-          <div class="mt-2">
-            原始路徑: ${path}<br>
-            encode後路徑: ${encodedPath}<br>
-            請嘗試手動訪問: <a href="${apiUrl}" target="_blank" class="text-blue-500 underline">${apiUrl}</a>
-          </div>
-        </div>
-      </div>
-    `;
-    
-    throw error;
+    console.error(error);
+    el.photos.innerHTML = errorHTML(error);
   }
 }
 
-// 獲取 GitHub Raw 文件 URL
-function getRawFileUrl(path) {
-  // 嚴格使用 URL 編碼，確保中文路徑正確處理
-  // 首先將路徑按 '/' 分割，然後對每部分分別編碼，最後重新組合
-  const pathParts = path.split('/');
-  const encodedPathParts = pathParts.map(part => encodeURIComponent(part));
-  const encodedPath = encodedPathParts.join('/');
-  
-  const rawUrl = `${config.rawBaseUrl}/${config.repoOwner}/${config.repoName}/${config.branch}/${encodedPath}`;
-  console.log(`生成 Raw 文件 URL:`);
-  console.log(`  原始路徑: ${path}`);
-  console.log(`  encode後路徑: ${encodedPath}`);
-  console.log(`  完整 URL: ${rawUrl}`);
-  return rawUrl;
+function showAlbumList({ push = true } = {}) {
+  if (push) {
+    const url = new URL(location.href);
+    url.searchParams.delete('album');
+    history.pushState({}, '', url);
+  }
+  closeLightbox();
+  document.title = config.siteTitle;
+  el.details.hidden = true;
+  el.albums.hidden = false;
 }
 
-// 當頁面加載完成時初始化應用
-document.addEventListener('DOMContentLoaded', initApp);
+el.photos.addEventListener('click', (e) => {
+  const card = e.target.closest('.photo-card');
+  if (card) openLightbox(Number(card.dataset.index));
+});
 
-// 處理瀏覽器後退/前進按鈕
-window.addEventListener('popstate', () => {
-  const urlParams = new URLSearchParams(window.location.search);
-  const albumName = urlParams.get('album');
-  
-  if (albumName) {
-    loadAlbumPhotos(decodeURIComponent(albumName));
-  } else {
-    showAlbumsList();
-  }
+el.back.addEventListener('click', () => showAlbumList());
+
+// ---------- 燈箱（含左右切換） ----------
+let lbIndex = 0;
+let lastFocus = null;
+
+function preload(i) {
+  const p = currentPhotos[i];
+  if (p) new Image().src = p.url;
+}
+
+function showPhoto(i) {
+  if (i < 0 || i >= currentPhotos.length) return;
+  lbIndex = i;
+  const p = currentPhotos[i];
+
+  el.lbImage.classList.add('switching');
+  const img = new Image();
+  img.onload = img.onerror = () => {
+    if (lbIndex !== i) return; // 連按時只顯示最後一張
+    el.lbImage.src = p.url;
+    el.lbImage.alt = p.name;
+    el.lbImage.classList.remove('switching');
+  };
+  img.src = p.url;
+
+  el.lbName.textContent = p.name;
+  el.lbCounter.textContent = `${i + 1} / ${currentPhotos.length}`;
+  el.lbPrev.disabled = i === 0;
+  el.lbNext.disabled = i === currentPhotos.length - 1;
+
+  preload(i + 1);
+  preload(i - 1);
+}
+
+function openLightbox(i) {
+  lastFocus = document.activeElement;
+  const single = currentPhotos.length < 2;
+  el.lbPrev.hidden = single;
+  el.lbNext.hidden = single;
+  el.lb.hidden = false;
+  document.body.style.overflow = 'hidden';
+  requestAnimationFrame(() => el.lb.classList.add('open'));
+  showPhoto(i);
+  el.lbClose.focus();
+}
+
+function closeLightbox() {
+  if (el.lb.hidden) return;
+  el.lb.classList.remove('open');
+  document.body.style.overflow = '';
+  setTimeout(() => {
+    el.lb.hidden = true;
+    el.lbImage.removeAttribute('src');
+  }, 250);
+  if (lastFocus) lastFocus.focus();
+}
+
+const prev = () => showPhoto(lbIndex - 1);
+const next = () => showPhoto(lbIndex + 1);
+
+el.lbPrev.addEventListener('click', prev);
+el.lbNext.addEventListener('click', next);
+el.lbClose.addEventListener('click', closeLightbox);
+
+// 點黑色背景關閉（點圖片或按鈕不關）
+el.lb.addEventListener('click', (e) => {
+  if (e.target === el.lb || e.target.classList.contains('lb-figure')) closeLightbox();
+});
+
+document.addEventListener('keydown', (e) => {
+  if (el.lb.hidden) return;
+  if (e.key === 'Escape') closeLightbox();
+  else if (e.key === 'ArrowLeft') prev();
+  else if (e.key === 'ArrowRight') next();
+});
+
+// 手機左右滑動切換
+let touchX = null;
+let touchY = null;
+el.lb.addEventListener('touchstart', (e) => {
+  touchX = e.touches[0].clientX;
+  touchY = e.touches[0].clientY;
+}, { passive: true });
+el.lb.addEventListener('touchend', (e) => {
+  if (touchX === null) return;
+  const dx = e.changedTouches[0].clientX - touchX;
+  const dy = e.changedTouches[0].clientY - touchY;
+  touchX = touchY = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) (dx < 0 ? next : prev)();
+});
+
+// ---------- 啟動 ----------
+function route() {
+  const album = new URLSearchParams(location.search).get('album');
+  if (album) openAlbum(album, { push: false });
+  else showAlbumList({ push: false });
+}
+
+window.addEventListener('popstate', route);
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('#site-title').textContent = config.siteTitle;
+  $('#site-description').textContent = config.siteDescription;
+  document.title = config.siteTitle;
+  loadAlbums();
+  route();
 });

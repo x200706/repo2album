@@ -11,7 +11,7 @@ Demo: [https://x200706.github.io/repo2album/](https://x200706.github.io/repo2alb
 - **Auto Scanning**: Automatically reads albums and photos via GitHub Contents API
 - **Dynamic Rendering**: No need to manually maintain file lists. Albums update automatically after you add or delete images through GitHub Contents API
 - **Responsive Design**: Fully compatible with desktops, tablets, mobile phones and all devices
-- **Image Preview**: Powered by PhotoSwipe 5, supports image zoom, pinch scaling and swipe navigation
+- **Lightbox**: Click a photo to view it large; switch photos with the left/right buttons, arrow keys or a swipe on mobile, Esc to close
 - **Lazy Loading**: Images load lazily to improve page loading speed
 - Simple Configuration: Just fork the repo and edit `gallery.js` to finish all settings
 
@@ -70,8 +70,8 @@ const config = {
 
 ## Technical Details
 - Frontend: HTML5 + CSS3 + JavaScript (ES6+)
-- CSS Framework: Tailwind CSS v3
-- Image Viewer: PhotoSwipe 5
+- Styling: plain CSS, no framework or CDN; colors live in CSS variables at the top of `style.css`
+- Lightbox: hand-written, no external library
 - Data API: GitHub Contents API
 
 ## Notes
